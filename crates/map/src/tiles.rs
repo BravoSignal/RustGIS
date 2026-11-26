@@ -852,7 +852,16 @@ mod tests {
         for path in ["https://maps.test/style.json", "maps/topo.json", "rustgis-login:broken"] {
             assert!(!is_local_style(path), "{path}");
         }
-        for path in ["\\\\server\\share\\topo.json", "//server/share/topo.json", "/home/me/maps/topo.txt"] {
+        // Windows reads mixed separators as a share too, and `C:topo.json` from the drive's current folder.
+        for path in [
+            "\\\\server\\share\\topo.json",
+            "//server/share/topo.json",
+            "/\\server\\share\\topo.json",
+            "\\/server/share/topo.json",
+            "file:///\\server\\share\\topo.json",
+            "C:topo.json",
+            "/home/me/maps/topo.txt",
+        ] {
             assert!(TileLayer::new("", TileKind::Style, path).repair().is_err(), "{path}");
         }
         assert!(TileLayer::new("", TileKind::Style, "maps/topo.json").repair().unwrap_err().contains("https://"));
