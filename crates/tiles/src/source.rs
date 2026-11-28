@@ -180,7 +180,9 @@ pub fn resolve(spec: &Spec) -> Resolve {
     } else if local {
         pmtiles::check_local(&spec.url)
     } else if spec.kind == Kind::Style && is_local_style(&spec.url) {
-        pmtiles::check_local_path(&spec.url, "a style file", &["json"])
+        // The decoded path: an address writes its own text encoded, so file:///maps/topo%2Ejson
+        // names the same `.json` file that the reading below opens.
+        pmtiles::check_local_path(&local_path(&spec.url), "a style file", &["json"])
     } else {
         address::check(&spec.url, None)
     };
@@ -641,7 +643,6 @@ pub fn is_local_style(url: &str) -> bool {
 /// reads `/maps/topo style.json`; a path the user typed is its own text, `%` and all. The slash a
 /// `file://` address puts before a Windows drive isn't part of the path (as
 /// `rustgis_map::paths::local_path` has it).
-#[cfg(not(target_arch = "wasm32"))]
 fn local_path(url: &str) -> String {
     let Some(rest) = url.strip_prefix("file://") else {
         return url.to_string();
@@ -671,14 +672,12 @@ fn local_path(url: &str) -> String {
 }
 
 /// The byte `%XX` writes, `hi` and `lo` its hexadecimal digits; `None` when either isn't one.
-#[cfg(not(target_arch = "wasm32"))]
 fn percent_byte(hi: Option<&u8>, lo: Option<&u8>) -> Option<u8> {
     let digit = |b: Option<&u8>| (*b? as char).to_digit(16);
     u8::try_from(digit(hi)? * 16 + digit(lo)?).ok()
 }
 
 /// A drive path from its root, `C:/…` (or `C:\…`), as a `file://` address writes it.
-#[cfg(not(target_arch = "wasm32"))]
 fn drive_root(p: &str) -> bool {
     p.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         && p.as_bytes().get(1) == Some(&b':')
@@ -1098,6 +1097,11 @@ mod tests {
         };
         let Resolve::Ready(r) = resolve(&spec(Kind::Style, &uri)) else { panic!("{uri} must resolve") };
         assert_eq!(r.style.layers.len(), 2);
+        // An encoded extension names the same file: the first check reads the decoded path too.
+        let stem = uri.strip_suffix(".json").expect("the address ends in .json");
+        let dotted = format!("{stem}%2Ejson");
+        let Resolve::Ready(r) = resolve(&spec(Kind::Style, &dotted)) else { panic!("{dotted} must resolve") };
+        assert_eq!(r.style.layers.len(), 2);
         // A network share written encoded into a `file://` address is refused once decoded.
         let hidden = "file:///%2F%2Fserver%2Fshare%2Ftopo.json";
         assert!(matches!(resolve(&spec(Kind::Style, hidden)), Resolve::Failed(_)));
@@ -1128,9 +1132,8 @@ mod tests {
     }
 
     /// A `file://` address names its file by encoded text (RFC 8089): it is decoded before the
-    /// file is read, and the slash before a Windows drive dropped, while a path the user typed
-    /// is its own text.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// file is checked and read, and the slash before a Windows drive dropped, while a path the
+    /// user typed is its own text.
     #[test]
     fn a_file_address_names_the_path_it_encodes() {
         for (written, read) in [
@@ -1144,6 +1147,7 @@ mod tests {
             ("file:///home/me/a%zz.json", "/home/me/a%zz.json"),
             ("file:///C:/Maps/topo%20style.json", "C:/Maps/topo style.json"),
             ("file:///C:\\Maps\\topo.json", "C:\\Maps\\topo.json"),
+            ("file:///home/me/maps/topo%2Ejson", "/home/me/maps/topo.json"),
         ] {
             assert_eq!(local_path(written), read, "{written}");
         }
