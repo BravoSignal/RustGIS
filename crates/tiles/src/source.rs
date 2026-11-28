@@ -622,6 +622,7 @@ pub fn archive_holds_vectors(kind: Kind, url: &str) -> Result<Option<bool>, Stri
 }
 
 /// The largest style document read from a file: far more than any published style.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_LOCAL_STYLE: u64 = 32 << 20;
 
 /// Whether a style's address is a file on this computer rather than a web address (as
@@ -635,20 +636,69 @@ pub fn is_local_style(url: &str) -> bool {
     url.starts_with("file://") || p.starts_with('/') || p.starts_with('\\') || drive
 }
 
+/// The path a style's address names on this computer. A `file://` address is percent-decoded, as
+/// RFC 8089 writes a file name's spaces and the like encoded, so `file:///maps/topo%20style.json`
+/// reads `/maps/topo style.json`; a path the user typed is its own text, `%` and all. The slash a
+/// `file://` address puts before a Windows drive isn't part of the path (as
+/// `rustgis_map::paths::local_path` has it).
+#[cfg(not(target_arch = "wasm32"))]
+fn local_path(url: &str) -> String {
+    let Some(rest) = url.strip_prefix("file://") else {
+        return url.to_string();
+    };
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match (b, percent_byte(bytes.get(i + 1), bytes.get(i + 2))) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    // A `file://` address is text: one whose escapes aren't text names no file on this computer.
+    let decoded = String::from_utf8(out).unwrap_or_else(|_| rest.to_string());
+    // `file:///C:/…` names the drive's root: the slash before the drive isn't part of the path.
+    match decoded.strip_prefix('/') {
+        Some(disk) if drive_root(disk) => disk.to_string(),
+        _ => decoded,
+    }
+}
+
+/// The byte `%XX` writes, `hi` and `lo` its hexadecimal digits; `None` when either isn't one.
+#[cfg(not(target_arch = "wasm32"))]
+fn percent_byte(hi: Option<&u8>, lo: Option<&u8>) -> Option<u8> {
+    let digit = |b: Option<&u8>| (*b? as char).to_digit(16);
+    u8::try_from(digit(hi)? * 16 + digit(lo)?).ok()
+}
+
+/// A drive path from its root, `C:/…` (or `C:\…`), as a `file://` address writes it.
+#[cfg(not(target_arch = "wasm32"))]
+fn drive_root(p: &str) -> bool {
+    p.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && p.as_bytes().get(1) == Some(&b':')
+        && matches!(p.as_bytes().get(2), Some(b'/' | b'\\'))
+}
+
 /// The style document in a `.json` file on this computer, given by its full path. Its own
 /// address may name this computer or the local network, as a layer's address the user gave may.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_local_style(path: &str) -> Result<Value, String> {
-    pmtiles::check_local_path(path, "a style file", &["json"])?;
-    let p = path.strip_prefix("file://").unwrap_or(path);
+    let p = local_path(path);
+    pmtiles::check_local_path(&p, "a style file", &["json"])?;
     let too_big = || format!("{p}: a style file is at most {} MB", MAX_LOCAL_STYLE >> 20);
-    let len = std::fs::metadata(p).map_err(|e| format!("{p}: {e}"))?.len();
+    let len = std::fs::metadata(&p).map_err(|e| format!("{p}: {e}"))?.len();
     if len > MAX_LOCAL_STYLE {
         return Err(too_big());
     }
     // Read no more than the limit allows, however large the file has grown since it was measured.
     let mut text = Vec::new();
-    let file = std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?;
+    let file = std::fs::File::open(&p).map_err(|e| format!("{p}: {e}"))?;
     std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_LOCAL_STYLE + 1), &mut text).map_err(|e| format!("{p}: {e}"))?;
     if text.len() as u64 > MAX_LOCAL_STYLE {
         return Err(too_big());
@@ -1037,6 +1087,20 @@ mod tests {
             Some(Source::Vector { tiles, .. }) => assert_eq!(tiles, &["https://local-style.example/{z}/{x}/{y}.pbf"]),
             _ => panic!("no vector source"),
         }
+        // A `file://` address reads the file it names, a space in the name written encoded.
+        let spaced = dir.join("topo style.json");
+        std::fs::write(&spaced, style.to_string()).unwrap();
+        let shown = spaced.display().to_string();
+        let uri = if cfg!(windows) {
+            format!("file:///{}", shown.replace('\\', "/").replace(' ', "%20"))
+        } else {
+            format!("file://{}", shown.replace(' ', "%20"))
+        };
+        let Resolve::Ready(r) = resolve(&spec(Kind::Style, &uri)) else { panic!("{uri} must resolve") };
+        assert_eq!(r.style.layers.len(), 2);
+        // A network share written encoded into a `file://` address is refused once decoded.
+        let hidden = "file:///%2F%2Fserver%2Fshare%2Ftopo.json";
+        assert!(matches!(resolve(&spec(Kind::Style, hidden)), Resolve::Failed(_)));
         // What can't be drawn says so, with the file it is about.
         let missing = dir.join("gone.json").display().to_string();
         let Resolve::Failed(e) = resolve(&spec(Kind::Style, &missing)) else { panic!("a missing file must fail") };
@@ -1061,6 +1125,34 @@ mod tests {
             assert!(pmtiles::check_local_path(path, "a style file", &["json"]).is_ok(), "{path}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `file://` address names its file by encoded text (RFC 8089): it is decoded before the
+    /// file is read, and the slash before a Windows drive dropped, while a path the user typed
+    /// is its own text.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_address_names_the_path_it_encodes() {
+        for (written, read) in [
+            ("/home/me/maps/topo.json", "/home/me/maps/topo.json"),
+            ("/home/me/maps/100% plain.json", "/home/me/maps/100% plain.json"),
+            ("C:\\Maps\\topo.json", "C:\\Maps\\topo.json"),
+            ("file:///home/me/maps/topo%20style.json", "/home/me/maps/topo style.json"),
+            ("file:///home/me/maps/day%23night.json", "/home/me/maps/day#night.json"),
+            ("file:///home/me/100%25ish.json", "/home/me/100%ish.json"),
+            // Not an escape: it stays as written.
+            ("file:///home/me/a%zz.json", "/home/me/a%zz.json"),
+            ("file:///C:/Maps/topo%20style.json", "C:/Maps/topo style.json"),
+            ("file:///C:\\Maps\\topo.json", "C:\\Maps\\topo.json"),
+        ] {
+            assert_eq!(local_path(written), read, "{written}");
+        }
+        // A share written encoded, or with the extra slash, is a share once decoded.
+        for share in ["file:////server/share/topo.json", "file:///%2F%2Fserver%2Fshare%2Ftopo.json"] {
+            let path = local_path(share);
+            assert!(path.starts_with("//"), "{share}: {path}");
+            assert!(pmtiles::check_local_path(&path, "a style file", &["json"]).is_err(), "{share}: {path}");
+        }
     }
 
     /// A tile layer of one source that names its credit is credited with that alone, not again
