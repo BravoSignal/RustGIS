@@ -75,7 +75,7 @@ impl TileKind {
     pub fn guess(url: &str) -> TileKind {
         let url = rustgis_data::login_address::inner(url);
         // A file's name is the whole path: `#` and `?` are characters of it, not a fragment or query.
-        if is_local_style(url) && url.to_ascii_lowercase().ends_with(".json") {
+        if is_local_style(url) && style_file_path(url).to_ascii_lowercase().ends_with(".json") {
             return TileKind::Style;
         }
         let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
@@ -565,7 +565,7 @@ impl TileLayer {
                 return Err("an uploaded MBTiles file needs a name".into());
             }
         } else if style_file {
-            check_path(&self.url, "json")?;
+            check_path(&style_file_path(&self.url), "json")?;
         } else if local {
             if self.error.is_none() {
                 check_path(&self.url, if self.kind == TileKind::MbTiles { "mbtiles" } else { "pmtiles" })?;
@@ -650,6 +650,17 @@ pub fn is_local_style(url: &str) -> bool {
     let p = url.strip_prefix("file://").unwrap_or(url);
     let drive = p.as_bytes().get(1) == Some(&b':') && p.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
     url.starts_with("file://") || p.starts_with('/') || p.starts_with('\\') || drive
+}
+
+/// The path a style file's address names for its checks: a `file://` address is percent-decoded
+/// as its reader opens it (RFC 8089), so `file:///maps/topo%2Ejson` checks as `topo.json`; any
+/// other address is its own text.
+fn style_file_path(url: &str) -> String {
+    if url.starts_with("file://") {
+        rustgis_data::address::percent_decode(url)
+    } else {
+        url.to_string()
+    }
 }
 
 /// Whether an archive's or style's file path may be read: absolute, a `.<ext>` file (`pmtiles`,
@@ -969,6 +980,19 @@ mod tests {
         assert_eq!((t.min_zoom, t.max_zoom, t.tile_size, t.opacity), (MAX_ZOOM, MAX_ZOOM, 256, 1.0));
         for bad in ["file:///etc/passwd", "ftp://x/{z}", "https://", "https:// x.com/{z}", "javascript:alert(1)"] {
             assert!(TileLayer::new("x", TileKind::Raster, bad).repair().is_err(), "{bad}");
+        }
+    }
+
+    /// A style file's encoded `file://` address is checked as the file it names, so it is added
+    /// and guessed as a style like its decoded form, while a share or a non-`.json` name written
+    /// encoded is still refused.
+    #[test]
+    fn an_encoded_style_file_address_is_checked_as_decoded() {
+        assert_eq!(TileKind::guess("file:///maps/topo%2Ejson"), TileKind::Style);
+        let mut t = TileLayer::new("Topo", TileKind::Style, "file:///maps/topo%2Ejson");
+        assert!(t.repair().is_ok(), "{:?}", t.url);
+        for bad in ["file:///%2F%2Fserver%2Fshare%2Ftopo.json", "file:///maps/topo%2Etxt"] {
+            assert!(TileLayer::new("Topo", TileKind::Style, bad).repair().is_err(), "{bad}");
         }
     }
 
