@@ -223,7 +223,7 @@ fn build_package(
     progress::begin(map.tiles.len());
     for t in &mut map.tiles {
         progress::step(1).map_err(|e| e.to_string())?;
-        let Some(file) = t.archive_file().map(str::to_string) else {
+        let Some(file) = t.local_file().map(str::to_string) else {
             // An archive added to the web app lives in its memory, not in a file to put in.
             if t.url.starts_with(rustgis_map::tiles::UPLOAD) {
                 uploaded.push(t.name.clone());
@@ -256,6 +256,9 @@ fn build_package(
                 }
                 t.url = format!("{BASEMAPS}/{name}");
                 entries.push((t.url.clone(), bytes));
+                if t.kind == rustgis_map::tiles::TileKind::Style {
+                    online.push(t.name.clone());
+                }
             }
             Err(e) => unread.push(format!("{} ({e})", t.name)),
         }
@@ -278,7 +281,7 @@ fn build_package(
         );
     }
     if !unread.is_empty() {
-        archive_error(s, format!("{} tile archive(s) couldn't be put in the field package: {}", unread.len(), unread.join(", ")));
+        archive_error(s, format!("{} tile source file(s) couldn't be put in the field package: {}", unread.len(), unread.join(", ")));
     }
     // The photos the features name go with them: going out, those named here, the features
     // naming them as before (the phone points them at the unpacked files); coming back, those
@@ -2326,6 +2329,27 @@ mod tests {
         assert_eq!(again, temp.path().join("unpacked 2"));
         unpack_into(&bytes, &again).unwrap();
         assert!(into.join("basemaps/site.mbtiles").is_file() && again.join("basemaps/site.mbtiles").is_file());
+    }
+
+    /// The phone receives the style document; its web sources still need a connection.
+    #[test]
+    fn field_package_carries_a_local_style_file() {
+        let temp = Temp::new("local-style");
+        let file = temp.path().join("style.json");
+        let doc = br#"{"version":8,"sources":{},"layers":[]}"#;
+        std::fs::write(&file, doc).unwrap();
+        let mut s = sample();
+        s.map_mut().tiles.push(TileLayer::new("Local style", TileKind::Style, file.display().to_string()));
+        let mark = s.notice_mark();
+        let (_, bytes) = package(&mut s, &json!({"name":"Survey", "extent":[-20,-40,60,40]})).unwrap();
+        let entries = rustgis_data::zip::read(&bytes).unwrap();
+        assert_eq!(entries.iter().find(|(name, _)| name == "basemaps/style.json").unwrap().1, doc);
+        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("Local style") && n.text.contains("online")));
+        let into = temp.path().join("unpacked");
+        let text = unpack_into(&bytes, &into).unwrap().0;
+        let project = project_in(&text, &into).unwrap();
+        let tile = project.maps[0].tiles.iter().find(|t| t.name == "Local style").unwrap();
+        assert_eq!(Path::new(&tile.url), into.join("basemaps/style.json"));
     }
 
     #[test]

@@ -75,7 +75,7 @@ impl TileKind {
     pub fn guess(url: &str) -> TileKind {
         let url = rustgis_data::login_address::inner(url);
         // A file's name is the whole path: `#` and `?` are characters of it, not a fragment or query.
-        if is_local_style(url) && style_file_path(url).to_ascii_lowercase().ends_with(".json") {
+        if is_local_style(url) && style_file_path(url).is_ok_and(|p| p.to_ascii_lowercase().ends_with(".json")) {
             return TileKind::Style;
         }
         let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
@@ -400,6 +400,11 @@ pub struct TileRepairs {
 }
 
 impl TileLayer {
+    /// A tile layer whose source document or archive stays in a local file.
+    pub fn local_file(&self) -> Option<&str> {
+        self.archive_file().or_else(|| (self.kind == TileKind::Style && is_local_archive(&self.url)).then_some(self.url.as_str()))
+    }
+
     /// The local archive that Repair Data Source replaces.
     pub fn archive_file(&self) -> Option<&str> {
         (matches!(self.kind, TileKind::PmTiles | TileKind::MbTiles) && is_local_archive(&self.url) && !self.url.starts_with(UPLOAD))
@@ -558,14 +563,18 @@ impl TileLayer {
         self.time_urls.dedup_by(|a, b| a.0 == b.0);
         self.time_urls.truncate(MAX_TIME_URLS);
         repairs.addresses = dated - self.time_urls.len() - usize::from(self.time_url.is_some());
-        let style_file = self.kind == TileKind::Style && is_local_style(&self.url);
+        let style_file = self.kind == TileKind::Style && is_local_archive(&self.url);
         let local = style_file || (matches!(self.kind, TileKind::PmTiles | TileKind::MbTiles) && is_local_archive(&self.url));
         if let Some(name) = self.url.strip_prefix(UPLOAD).filter(|_| self.kind == TileKind::MbTiles) {
             if name.is_empty() || name.len() > 512 || name.chars().any(char::is_control) {
                 return Err("an uploaded MBTiles file needs a name".into());
             }
         } else if style_file {
-            check_path(&style_file_path(&self.url), "json")?;
+            if self.error.is_none() {
+                let decoded = style_file_path(&self.url).map_err(str::to_string)?;
+                check_path(&decoded, "json")?;
+                self.url = decoded;
+            }
         } else if local {
             if self.error.is_none() {
                 check_path(&self.url, if self.kind == TileKind::MbTiles { "mbtiles" } else { "pmtiles" })?;
@@ -577,10 +586,14 @@ impl TileLayer {
         self.name = self.name.trim().chars().take(120).collect();
         if self.name.is_empty() {
             let file = || {
-                std::path::Path::new(self.url.trim_start_matches(UPLOAD).trim_start_matches("file://"))
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_string)
+                std::path::Path::new(&if style_file {
+                    style_file_path(&self.url).ok()?
+                } else {
+                    self.url.trim_start_matches(UPLOAD).trim_start_matches("file://").to_string()
+                })
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
             };
             self.name = if local { file() } else { host_of(&self.url).map(str::to_string) }.unwrap_or_else(|| "Tiles".into());
         }
@@ -655,12 +668,8 @@ pub fn is_local_style(url: &str) -> bool {
 /// The path a style file's address names for its checks: a `file://` address is percent-decoded
 /// as its reader opens it (RFC 8089), so `file:///maps/topo%2Ejson` checks as `topo.json`; any
 /// other address is its own text.
-fn style_file_path(url: &str) -> String {
-    if url.starts_with("file://") {
-        rustgis_data::address::percent_decode(url)
-    } else {
-        url.to_string()
-    }
+fn style_file_path(url: &str) -> Result<String, &'static str> {
+    rustgis_data::address::local_file_path(url)
 }
 
 /// Whether an archive's or style's file path may be read: absolute, a `.<ext>` file (`pmtiles`,
@@ -776,7 +785,7 @@ impl TileLayer {
             headers_shown: _,
         } = self;
         use crate::TileRole as R;
-        let mut out = vec![(R::Url, url.as_str(), self.archive_file().is_some())];
+        let mut out = vec![(R::Url, url.as_str(), self.local_file().is_some())];
         if let Some(v) = time_url {
             out.push((R::TimeUrl, v.as_str(), false));
         }
@@ -854,7 +863,7 @@ mod tests {
             assert_eq!(TileKind::guess(path), TileKind::Style, "{path}");
             let mut t = TileLayer::new("", TileKind::Style, path);
             t.repair().unwrap();
-            assert_eq!(t.url, path);
+            assert_eq!(t.url, style_file_path(path).unwrap());
             // (A path's separators are this system's: a Windows path is named on Windows.)
             if !path.starts_with("C:") || cfg!(windows) {
                 assert_eq!(t.name, "topo", "{path}");
@@ -875,7 +884,7 @@ mod tests {
         ] {
             assert!(TileLayer::new("", TileKind::Style, path).repair().is_err(), "{path}");
         }
-        assert!(TileLayer::new("", TileKind::Style, "maps/topo.json").repair().unwrap_err().contains("https://"));
+        assert!(TileLayer::new("", TileKind::Style, "maps/topo.json").repair().unwrap_err().contains("full path"));
     }
 
     #[test]
@@ -988,6 +997,10 @@ mod tests {
     /// encoded is still refused.
     #[test]
     fn an_encoded_style_file_address_is_checked_as_decoded() {
+        assert!(style_file_path("file:///maps/%FF.json").is_err());
+        assert!(style_file_path("file:///C:topo.json").is_err());
+        assert!(style_file_path("file://server/share/topo.json").is_err());
+
         assert_eq!(TileKind::guess("file:///maps/topo%2Ejson"), TileKind::Style);
         let mut t = TileLayer::new("Topo", TileKind::Style, "file:///maps/topo%2Ejson");
         assert!(t.repair().is_ok(), "{:?}", t.url);

@@ -160,7 +160,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// The executor and its source-reach selector accept the same explicit or guessed kind.
-fn add_kind(p: &Value, url: &str) -> Result<TileKind, String> {
+pub(crate) fn add_kind(p: &Value, url: &str) -> Result<TileKind, String> {
     match ps(p, "kind") {
         Some(k) => TileKind::from_code(k).ok_or_else(|| format!("unknown kind '{k}' (raster, vector, style, pmtiles or mbtiles)")),
         None => Ok(TileKind::guess(url)),
