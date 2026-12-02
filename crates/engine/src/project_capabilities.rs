@@ -645,15 +645,36 @@ fn command_removes_duplicate_labels(id: &str, params: &Value) -> bool {
     }
 }
 
-/// An older reader cannot execute a local-style add, including a recorded script step.
+/// An older reader cannot keep a local style added directly, or opened from a saved inline map
+/// or project. Read imports' data-before-text choice as the command does; paths have file headers.
 fn command_adds_style_file(id: &str, params: &Value) -> bool {
     match id {
         "map.addTiles" => params.get("url").and_then(Value::as_str).map(str::trim).is_some_and(|url| {
             rustgis_map::tiles::is_local_style(url) && crate::cmd::tiles::add_kind(params, url) == Ok(rustgis_map::tiles::TileKind::Style)
         }),
+        "map.import" | "project.fromTemplate" => {
+            crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|text| text_uses_style_file(&text))
+        }
+        // This command reads only `text`, even when the step also holds `data`.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_uses_style_file),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_adds_style_file)),
         _ => false,
     }
+}
+
+/// A headerless inline project still needs its maps' and replayable steps' capabilities. A map
+/// needs only tile metadata, skipping its feature payload; Project's default fields could
+/// otherwise hide a map's top-level tile layers.
+fn text_uses_style_file(text: &str) -> bool {
+    #[derive(Deserialize)]
+    struct InlineTiles {
+        maps: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        tiles: Vec<rustgis_map::tiles::TileLayer>,
+    }
+    let Ok(document) = serde_json::from_str::<InlineTiles>(text) else { return false };
+    document.tiles.iter().any(|tile| tile.kind == rustgis_map::tiles::TileKind::Style && tile.local_file().is_some())
+        || (document.maps.is_some() && inline_project_requires(text, "tile-style-file").unwrap_or(false))
 }
 
 /// A saved `map.addTiles` or `map.setTiles` drawing a tile layer's pictures nearest (#2804), read as
@@ -2802,6 +2823,45 @@ mod tests {
         assert_eq!(opened.maps[0].tiles.len(), 1);
         assert!(opened.maps[0].tiles[0].error.as_ref().is_some_and(|e| e.contains("folder")));
         assert_eq!(serde_json::to_value(&opened).unwrap()["maps"][0]["tiles"][0]["url"], "styles/topo.json");
+    }
+
+    /// The outer saved task protects headerless inline documents, including base64 imports and
+    /// a project whose own task opens another project. Web-only styles need no new capability.
+    #[test]
+    fn saved_inline_local_styles_require_a_reader_that_keeps_them() {
+        use base64::Engine;
+        let mut local: Value = serde_json::from_str(include_str!("../../../schema/fixtures/tile_style_file.rgis")).unwrap();
+        local.as_object_mut().unwrap().remove("requires");
+        let mut web = local.clone();
+        web["maps"][0]["tiles"][0]["url"] = json!("https://example.test/style.json");
+        let needs = |id: &str, params: Value| {
+            let mut outer = serde_json::to_value(Project::default()).unwrap();
+            outer["tasks"] = json!([{"name":"Open", "steps":[{"title":"Open", "command":id, "params":params}]}]);
+            let project = Project::from_json(&outer.to_string()).unwrap();
+            serde_json::to_value(project).unwrap().get("requires").cloned().unwrap_or(json!([]))
+        };
+        for (id, local, web) in [
+            ("project.openText", local.to_string(), web.to_string()),
+            ("map.import", local["maps"][0].to_string(), web["maps"][0].to_string()),
+            ("map.import", local.to_string(), web.to_string()),
+            ("project.fromTemplate", local.to_string(), web.to_string()),
+        ] {
+            assert_eq!(needs(id, json!({"text":local})), json!(["tile-style-file"]), "{id}");
+            assert_eq!(needs(id, json!({"text":web})), json!([]), "{id}");
+            let (local_data, web_data) =
+                (base64::engine::general_purpose::STANDARD.encode(&local), base64::engine::general_purpose::STANDARD.encode(&web));
+            let text_wins = id == "project.openText";
+            assert_eq!(needs(id, json!({"text":local,"data":web_data})), if text_wins { json!(["tile-style-file"]) } else { json!([]) });
+            assert_eq!(needs(id, json!({"text":web,"data":local_data})), if text_wins { json!([]) } else { json!(["tile-style-file"]) });
+        }
+        let mut nested = web;
+        nested["tasks"] =
+            json!([{"name":"Inner", "steps":[{"title":"Open", "command":"project.openText", "params":{"text":local.to_string()}}]}]);
+        assert_eq!(needs("project.openText", json!({"text":nested.to_string()})), json!(["tile-style-file"]));
+        assert_eq!(
+            needs("script.run", json!({"script":format!("project.openText {}", json!({"text":local.to_string()}))})),
+            json!(["tile-style-file"])
+        );
     }
 
     /// A tile layer drawn nearest (#2804) reads back as it was and saving names `tile-resampling`;

@@ -1,7 +1,6 @@
 //! Bounded asynchronous reads of local styles. Parsed styles survive pending TileJSON fetches.
 
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use web_time::Duration;
 
 type Answer = Arc<Mutex<Option<Result<Arc<Style>, String>>>>;
@@ -14,13 +13,29 @@ type Reads = HashMap<String, Read>;
 const MAX_READS: usize = 4;
 const MAX_STYLES: usize = super::MAX_RESOLVED;
 pub(super) const REFRESH: Duration = Duration::from_secs(60);
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Worker reservations outlive cache refreshes, including reads stuck in the operating system.
+fn active() -> &'static Mutex<[Option<Instant>; MAX_READS]> {
+    static ACTIVE: Mutex<[Option<Instant>; MAX_READS]> = Mutex::new([None; MAX_READS]);
+    &ACTIVE
+}
 
 /// Releases the reserved slot even if a cancellation callback panics or spawning fails.
-struct Slot;
+struct Slot(usize);
+impl Slot {
+    /// Reserve a worker and record its start independently of the document it may produce.
+    fn reserve() -> Option<Self> {
+        let mut workers = active().lock().unwrap_or_else(|e| e.into_inner());
+        let (index, started) = workers.iter_mut().enumerate().find(|(_, started)| started.is_none())?;
+        *started = Some(Instant::now());
+        Some(Self(index))
+    }
+}
 impl Drop for Slot {
     fn drop(&mut self) {
-        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        if let Some(started) = active().lock().unwrap_or_else(|e| e.into_inner()).get_mut(self.0) {
+            *started = None;
+        }
     }
 }
 
@@ -73,22 +88,20 @@ pub(super) fn get(path: &str) -> Result<Option<Arc<Style>>, String> {
             return Ok(None);
         }
     }
-    if ACTIVE.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_READS).then_some(n + 1)).is_err() {
-        let stalled = all.values().any(|read| {
-            read.started.elapsed() > Duration::from_secs(30) && read.answer.lock().unwrap_or_else(|e| e.into_inner()).is_none()
-        });
+    let Some(slot) = Slot::reserve() else {
+        let stalled =
+            active().lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().any(|started| started.elapsed() > Duration::from_secs(30));
         return if stalled {
             Err("style file reads are occupied by stalled storage; retry after storage responds".into())
         } else {
             Ok(None)
         };
-    }
+    };
     let answer: Answer = Arc::new(Mutex::new(None));
     all.insert(path.to_string(), Read { started: Instant::now(), used: Instant::now(), answer: answer.clone() });
     let name = path.to_string();
     let still = cache::current_still();
     let counted = cache::Counted::start();
-    let slot = Slot;
     drop(all);
     let worker_answer = answer.clone();
     let worker_name = name.clone();
@@ -124,6 +137,28 @@ pub(super) fn get(path: &str) -> Result<Option<Arc<Style>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reloading drops documents, but cannot make occupied storage workers young or free again.
+    #[test]
+    fn stalled_workers_still_report_an_error_after_refresh() {
+        let _turn = cache::turn();
+        super::forget();
+        let slots: Vec<_> = (0..MAX_READS).map(|_| Slot::reserve().unwrap()).collect();
+        let started = Instant::now() - Duration::from_secs(31);
+        active().lock().unwrap().fill(Some(started));
+        for i in 0..MAX_READS {
+            reads()
+                .lock()
+                .unwrap()
+                .insert(format!("stalled-{i}.json"), Read { started, used: started, answer: Arc::new(Mutex::new(None)) });
+        }
+        assert!(get("another.json").unwrap_err().contains("stalled storage"));
+        super::forget();
+        assert!(get("another.json").unwrap_err().contains("stalled storage"));
+        assert!(Slot::reserve().is_none(), "refresh does not allow a fifth worker");
+        drop(slots);
+        assert!(Slot::reserve().is_some(), "a finished worker releases its reservation");
+    }
 
     #[test]
     fn older_finished_styles_do_not_exhaust_the_session_cache() {
