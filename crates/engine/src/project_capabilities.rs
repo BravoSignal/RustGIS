@@ -645,36 +645,36 @@ fn command_removes_duplicate_labels(id: &str, params: &Value) -> bool {
     }
 }
 
-/// An older reader cannot keep a local style added directly, or opened from a saved inline map
-/// or project. Read imports' data-before-text choice as the command does; paths have file headers.
+/// An older reader cannot keep a local style added directly or imported with a map. Opened
+/// projects use the shared bounded walk in [`collect_opened_project`], without restarting it here.
 fn command_adds_style_file(id: &str, params: &Value) -> bool {
     match id {
         "map.addTiles" => params.get("url").and_then(Value::as_str).map(str::trim).is_some_and(|url| {
             rustgis_map::tiles::is_local_style(url) && crate::cmd::tiles::add_kind(params, url) == Ok(rustgis_map::tiles::TileKind::Style)
         }),
-        "map.import" | "project.fromTemplate" => {
-            crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|text| text_uses_style_file(&text))
-        }
-        // This command reads only `text`, even when the step also holds `data`.
-        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_uses_style_file),
+        "map.import" => crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|text| text_uses_style_file(&text)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_adds_style_file)),
         _ => false,
     }
 }
 
-/// A headerless inline project still needs its maps' and replayable steps' capabilities. A map
-/// needs only tile metadata, skipping its feature payload; Project's default fields could
-/// otherwise hide a map's top-level tile layers.
+/// Map import reads either a map or a project's maps, never the project's saved commands. Read
+/// only tile metadata, skipping feature payloads and avoiding a new project-capability walk.
 fn text_uses_style_file(text: &str) -> bool {
     #[derive(Deserialize)]
-    struct InlineTiles {
-        maps: Option<serde::de::IgnoredAny>,
+    struct InlineMap {
         #[serde(default)]
         tiles: Vec<rustgis_map::tiles::TileLayer>,
     }
-    let Ok(document) = serde_json::from_str::<InlineTiles>(text) else { return false };
-    document.tiles.iter().any(|tile| tile.kind == rustgis_map::tiles::TileKind::Style && tile.local_file().is_some())
-        || (document.maps.is_some() && inline_project_requires(text, "tile-style-file").unwrap_or(false))
+    #[derive(Deserialize)]
+    struct InlineProject {
+        #[serde(default)]
+        maps: Vec<InlineMap>,
+    }
+    let local =
+        |map: &InlineMap| map.tiles.iter().any(|tile| tile.kind == rustgis_map::tiles::TileKind::Style && tile.local_file().is_some());
+    serde_json::from_str::<InlineMap>(text).is_ok_and(|map| local(&map))
+        || serde_json::from_str::<InlineProject>(text).is_ok_and(|project| project.maps.iter().any(local))
 }
 
 /// A saved `map.addTiles` or `map.setTiles` drawing a tile layer's pictures nearest (#2804), read as
@@ -2858,6 +2858,7 @@ mod tests {
         nested["tasks"] =
             json!([{"name":"Inner", "steps":[{"title":"Open", "command":"project.openText", "params":{"text":local.to_string()}}]}]);
         assert_eq!(needs("project.openText", json!({"text":nested.to_string()})), json!(["tile-style-file"]));
+        assert_eq!(needs("map.import", json!({"text":nested.to_string()})), json!([]), "map import leaves the project's tasks behind");
         assert_eq!(
             needs("script.run", json!({"script":format!("project.openText {}", json!({"text":local.to_string()}))})),
             json!(["tile-style-file"])
